@@ -69,3 +69,33 @@ termination (a prior silent-leak path). Still emits real `process_termination` e
 - Largest valid dataset currently on disk: `/tmp/eforge-p2-8h/` (8 sim-hours, all
   formats, GROUND_TRUTH present). Two invalid 1.2 GB partial runs sit under
   `scenarios/vmg-phishing-ransomware-14d/{data,data.failed-20260530}/` (gitignored).
+
+## Code review outcome (3-stream review of this branch)
+Reviewed via parallel streams (pr-review-toolkit, superpowers, Codex/GPT-5.5).
+Consensus: the 5-tuple index is correct (all three `open_connections` mutation
+sites maintained under the lock; key fields immutable post-open; byte-identical
+output) and the lifecycle change upholds determinism / OS-awareness. Round-1 fixes
+landed in this branch:
+
+- **Test correctness:** the two stale-cleanup tests monkeypatched `_get_rng`, which
+  the cleanup path no longer calls — a dead no-op that let them pass for the wrong
+  reason. Rewrote them to assert deterministic termination directly.
+- **Latent crash guarded:** `_find_actor` / the synthetic-actor fallback build a
+  `User(username=...)` that raises on owners violating the username pattern
+  (`LOCAL SERVICE`, `NETWORK SERVICE`, `NT AUTHORITY\\SYSTEM`). Currently unreachable
+  (only `svchost.exe` gets spaced owners and it's filtered by `system_patterns`), but
+  the now-deterministic cleanup increases exposure. Added a `_VALID_ACTOR_USERNAME`
+  guard that skips unmappable owners, plus a regression test.
+
+Accepted-as-is design decisions (deliberate, not oversights):
+
+- **Baseline noise shifts** because the 0.72/0.95 probabilistic survivor tail is gone;
+  every eligible non-system process now terminates promptly past its target lifetime.
+  Call this out at the next `dev→main` CHANGELOG bump for downstream dataset consumers.
+- **Linux "unbounded foreground" sentinels** (`tail -f`, `watch`, `--follow`,
+  `code/codium` → `_linux_foreground_lifetime()` returns `None`) now receive a finite
+  10m–10h stale lifetime instead of running to session end. Accepted: such procs are
+  rare in baseline and finalized foreground lifetimes dominate; not worth special-casing.
+- **System/service-owned terminations** keep the user-attributed
+  `generate_process_termination()` path rather than routing through
+  `generate_system_process_termination()`. Left for a future evidence-semantics pass.
