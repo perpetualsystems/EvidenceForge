@@ -112,6 +112,9 @@ class StateManager:
         self._linux_pid_used_ids: dict[str, set[int]] = {}
         self._linux_pid_allocations: dict[str, list[tuple[datetime, int]]] = {}
         self._connection_id_counter = 0
+        # Index: normalized 5-tuple -> set of conn_ids, for O(1) endpoint-reuse lookups
+        # (avoids scanning all open_connections on every ephemeral-port allocation).
+        self._open_connections_by_tuple: dict[tuple[str, int, str, int, str], set[str]] = {}
         self._windows_session_id_counters: dict[str, int] = {}
         self._linux_logind_session_counters: dict[str, int] = {}
         self._linux_logind_session_initials: dict[str, int] = {}
@@ -1228,10 +1231,67 @@ class StateManager:
             )
 
             self.state.open_connections[conn_id] = connection
+            self._index_open_connection(conn_id, connection)
             logger.debug(
                 f"Opened connection {conn_id}: {src_ip}:{src_port} -> {dst_ip}:{dst_port} ({protocol})"
             )
             return conn_id
+
+    @staticmethod
+    def _conn_tuple_key(
+        src_ip: str, src_port: int, dst_ip: str, dst_port: int, protocol: str
+    ) -> tuple[str, int, str, int, str]:
+        """Normalized 5-tuple key (IPv4-mapped ``::ffff:`` prefix stripped) for reuse lookups."""
+        return (
+            src_ip.removeprefix("::ffff:"),
+            src_port,
+            dst_ip.removeprefix("::ffff:"),
+            dst_port,
+            protocol,
+        )
+
+    def _index_open_connection(self, conn_id: str, connection: OpenConnection) -> None:
+        """Add a connection to the 5-tuple index. Caller must hold ``self._lock``."""
+        key = self._conn_tuple_key(
+            connection.src_ip,
+            connection.src_port,
+            connection.dst_ip,
+            connection.dst_port,
+            connection.protocol,
+        )
+        self._open_connections_by_tuple.setdefault(key, set()).add(conn_id)
+
+    def _deindex_open_connection(self, conn_id: str, connection: OpenConnection) -> None:
+        """Remove a connection from the 5-tuple index. Caller must hold ``self._lock``."""
+        key = self._conn_tuple_key(
+            connection.src_ip,
+            connection.src_port,
+            connection.dst_ip,
+            connection.dst_port,
+            connection.protocol,
+        )
+        cids = self._open_connections_by_tuple.get(key)
+        if cids is not None:
+            cids.discard(conn_id)
+            if not cids:
+                del self._open_connections_by_tuple[key]
+
+    def get_open_connections_for_tuple(
+        self, src_ip: str, src_port: int, dst_ip: str, dst_port: int, protocol: str
+    ) -> list[OpenConnection]:
+        """Return open connections exactly matching the normalized 5-tuple.
+
+        Uses the 5-tuple index for O(matches) lookup instead of an
+        O(open_connections) scan. Matching is on the IPv4-mapped-normalized
+        source/destination IPs plus exact ports and protocol.
+        """
+        with self._lock:
+            key = self._conn_tuple_key(src_ip, src_port, dst_ip, dst_port, protocol)
+            cids = self._open_connections_by_tuple.get(key)
+            if not cids:
+                return []
+            conns = self.state.open_connections
+            return [conns[cid] for cid in cids if cid in conns]
 
     def get_zeek_uid(self, conn_id: str) -> str:
         """Get the Zeek UID for a connection.
@@ -1305,8 +1365,10 @@ class StateManager:
             True if connection was found and removed, False if not found
         """
         with self._lock:
-            if conn_id in self.state.open_connections:
+            conn = self.state.open_connections.get(conn_id)
+            if conn is not None:
                 del self.state.open_connections[conn_id]
+                self._deindex_open_connection(conn_id, conn)
                 logger.debug(f"Closed connection {conn_id}")
                 return True
             return False
@@ -1335,7 +1397,8 @@ class StateManager:
                 if conn.state in self._TERMINAL_CONN_STATES
             ]
             for cid in to_remove:
-                del self.state.open_connections[cid]
+                conn = self.state.open_connections.pop(cid)
+                self._deindex_open_connection(cid, conn)
             return len(to_remove)
 
     # ========================================

@@ -4447,17 +4447,9 @@ class ActivityGenerator:
             if seen_at is not None and abs(ts_epoch - seen_at) <= reuse_window:
                 return True
 
-        wanted_src = src_ip.removeprefix("::ffff:")
-        wanted_dst = dst_ip.removeprefix("::ffff:")
-        for connection in self.state_manager.state.open_connections.values():
-            if (
-                connection.src_ip.removeprefix("::ffff:") != wanted_src
-                or connection.src_port != src_port
-                or connection.dst_ip.removeprefix("::ffff:") != wanted_dst
-                or connection.dst_port != dst_port
-                or connection.protocol != proto
-            ):
-                continue
+        for connection in self.state_manager.get_open_connections_for_tuple(
+            src_ip, src_port, dst_ip, dst_port, proto
+        ):
             observed_times = [ensure_utc(connection.start_time)]
             if connection.close_time is not None:
                 observed_times.append(ensure_utc(connection.close_time))
