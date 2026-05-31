@@ -34,6 +34,7 @@ Contains the BaselineMixin with methods for:
 import logging
 import math
 import random
+import re
 import shlex
 import string
 from datetime import UTC, datetime, timedelta
@@ -106,6 +107,11 @@ logger = logging.getLogger(__name__)
 _LINUX_REMOTE_ADMIN_HOURLY_BASE_PROBABILITY = 0.28
 _LINUX_REMOTE_ADMIN_SECOND_SESSION_PROBABILITY = 0.18
 _LINUX_AMBIENT_SSH_NOISE_BAND = 0.006
+
+# Mirrors the User.username field pattern (models/scenario.py). Process owners
+# that do not match this (e.g. "LOCAL SERVICE", "NT AUTHORITY\\SYSTEM") cannot
+# form a valid User and must not be passed to actor resolution.
+_VALID_ACTOR_USERNAME = re.compile(r"^[a-zA-Z0-9._$-]+$")
 
 
 def _ufw_block_syn_packet_len(src_ip: str) -> int:
@@ -3345,6 +3351,14 @@ class BaselineMixin:
                 if current_hour < target_end:
                     continue
 
+                # Owners like "LOCAL SERVICE" / "NT AUTHORITY\\SYSTEM" violate the
+                # User.username pattern; both _find_actor and the synthetic fallback
+                # below would raise on them. Skip rather than crash. Currently
+                # unreachable — such processes are svchost-hosted and filtered by
+                # system_patterns above — but the deterministic cleanup path would
+                # otherwise be one mis-assigned owner away from a hard failure.
+                if not _VALID_ACTOR_USERNAME.match(proc.username):
+                    continue
                 actor = self._find_actor(proc.username) or User(
                     username=proc.username,
                     full_name=proc.username,

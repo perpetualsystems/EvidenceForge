@@ -304,19 +304,14 @@ class TestStaleProcessBoundedCleanup:
         )
         return engine
 
-    def test_past_target_process_terminates_without_probabilistic_survivor_tail(self, monkeypatch):
-        """Eligible stale processes should terminate even when random survival would win."""
-        import evidenceforge.generation.engine.baseline as baseline
+    def test_past_target_process_terminates_without_probabilistic_survivor_tail(self):
+        """Eligible stale processes terminate deterministically once past target lifetime.
 
-        class NeverTerminateRng:
-            def random(self) -> float:
-                return 0.99
-
-            def uniform(self, start: float, _end: float) -> float:
-                return start
-
-        monkeypatch.setattr(baseline, "_get_rng", lambda: NeverTerminateRng())
-
+        The old cleanup gated termination on a probabilistic survivor tail
+        (0.72/0.95). That gate is gone: any eligible non-system process past its
+        target lifetime is terminated unconditionally, so a 12h-old process must
+        be gone with exactly one termination event.
+        """
         state_manager = StateManager()
         system = System(hostname="WKS-01", ip="10.0.10.1", os="Windows 10", type="workstation")
         engine = self._engine_for(state_manager, system)
@@ -348,19 +343,13 @@ class TestStaleProcessBoundedCleanup:
         assert state_manager.get_process("WKS-01", pid) is None
         assert termination_pids == [pid]
 
-    def test_hourly_stale_cleanup_reaches_bounded_steady_state(self, monkeypatch):
-        """Repeated hourly launches should not create an unbounded running-process tail."""
-        import evidenceforge.generation.engine.baseline as baseline
+    def test_hourly_stale_cleanup_reaches_bounded_steady_state(self):
+        """Repeated hourly launches should not create an unbounded running-process tail.
 
-        class NeverTerminateRng:
-            def random(self) -> float:
-                return 0.99
-
-            def uniform(self, start: float, _end: float) -> float:
-                return start
-
-        monkeypatch.setattr(baseline, "_get_rng", lambda: NeverTerminateRng())
-
+        Deterministic per-process target lifetimes (no probabilistic survivor
+        tail) must drive the active-process count to a bounded steady state and
+        fully drain once launches stop.
+        """
         state_manager = StateManager()
         system = System(hostname="LNX-01", ip="10.0.10.2", os="Linux Ubuntu 22.04", type="server")
         engine = self._engine_for(state_manager, system)
@@ -397,6 +386,36 @@ class TestStaleProcessBoundedCleanup:
         assert max(active_counts[-6:]) <= 4
         assert len(termination_pids) == created
         assert state_manager.get_processes_on_system("LNX-01") == []
+
+    def test_stale_cleanup_skips_owner_that_cannot_form_a_valid_user(self):
+        """A stale process owned by a space-bearing identity must not crash cleanup.
+
+        Owners like "LOCAL SERVICE" violate the User.username pattern, so neither
+        _find_actor nor the synthetic-actor fallback can build a User for them.
+        Cleanup must skip such a process rather than raise a ValidationError.
+        """
+        state_manager = StateManager()
+        system = System(hostname="WKS-01", ip="10.0.10.1", os="Windows 10", type="workstation")
+        engine = self._engine_for(state_manager, system)
+
+        start = datetime(2024, 3, 15, 8, 0, 0, tzinfo=UTC)
+        state_manager.set_current_time(start)
+        pid = state_manager.create_process(
+            "WKS-01",
+            0,
+            r"C:\Program Files\Custom\customsvc.exe",
+            "customsvc.exe",
+            "LOCAL SERVICE",
+            "Medium",
+            logon_id="0x3e5",
+        )
+
+        current = start + timedelta(hours=12)
+        state_manager.set_current_time(current)
+        # Must not raise; the unmappable owner is skipped and left in state.
+        engine._terminate_stale_processes(current)
+
+        assert state_manager.get_process("WKS-01", pid) is not None
 
 
 class TestProtectionListCompleteness:
