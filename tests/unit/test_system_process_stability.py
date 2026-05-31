@@ -23,10 +23,12 @@
 """Tests for system process stability — seeded PIDs must survive the full scenario."""
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from evidenceforge.events.dispatcher import EventDispatcher
 from evidenceforge.generation.activity import ActivityGenerator
 from evidenceforge.generation.engine.baseline import BaselineMixin
 from evidenceforge.generation.engine.emitter_setup import EmitterSetupMixin
@@ -277,6 +279,143 @@ class TestSystemProcessProtection:
             assert sys_key in state_manager.state.running_processes, (
                 f"System process '{role}' was incorrectly terminated"
             )
+
+
+class TestStaleProcessBoundedCleanup:
+    """Baseline stale cleanup should bound non-system process state."""
+
+    def _engine_for(self, state_manager: StateManager, system: System) -> Any:
+        """Build a minimal baseline engine with real process termination dispatch."""
+        dispatcher = EventDispatcher(state_manager=state_manager, emitters={})
+        ag = ActivityGenerator(state_manager, {}, dispatcher=dispatcher)
+        engine = type("FakeEngine", (BaselineMixin,), {}).__new__(
+            type("FakeEngine", (BaselineMixin,), {})
+        )
+        engine.state_manager = state_manager
+        engine.activity_generator = ag
+        engine.scenario = Mock()
+        engine.scenario.environment.systems = [system]
+        engine.scenario.environment.users = [
+            User(username="alice", full_name="Alice", email="alice@example.local", enabled=True)
+        ]
+        engine._system_pids = {}
+        engine._find_actor = lambda username: User(
+            username=username, full_name=username, email=f"{username}@example.local", enabled=True
+        )
+        return engine
+
+    def test_past_target_process_terminates_without_probabilistic_survivor_tail(self):
+        """Eligible stale processes terminate deterministically once past target lifetime.
+
+        The old cleanup gated termination on a probabilistic survivor tail
+        (0.72/0.95). That gate is gone: any eligible non-system process past its
+        target lifetime is terminated unconditionally, so a 12h-old process must
+        be gone with exactly one termination event.
+        """
+        state_manager = StateManager()
+        system = System(hostname="WKS-01", ip="10.0.10.1", os="Windows 10", type="workstation")
+        engine = self._engine_for(state_manager, system)
+        termination_pids = []
+        original_termination = engine.activity_generator.generate_process_termination
+
+        def record_termination(*args: Any, **kwargs: Any) -> None:
+            termination_pids.append(kwargs["pid"])
+            return original_termination(*args, **kwargs)
+
+        engine.activity_generator.generate_process_termination = record_termination
+
+        start = datetime(2024, 3, 15, 8, 0, 0, tzinfo=UTC)
+        state_manager.set_current_time(start)
+        pid = state_manager.create_process(
+            "WKS-01",
+            0,
+            r"C:\Users\alice\AppData\Local\ReportViewer\reportviewer.exe",
+            "reportviewer.exe",
+            "alice",
+            "Medium",
+            logon_id="0x1234",
+        )
+
+        current = start + timedelta(hours=12)
+        state_manager.set_current_time(current)
+        engine._terminate_stale_processes(current)
+
+        assert state_manager.get_process("WKS-01", pid) is None
+        assert termination_pids == [pid]
+
+    def test_hourly_stale_cleanup_reaches_bounded_steady_state(self):
+        """Repeated hourly launches should not create an unbounded running-process tail.
+
+        Deterministic per-process target lifetimes (no probabilistic survivor
+        tail) must drive the active-process count to a bounded steady state and
+        fully drain once launches stop.
+        """
+        state_manager = StateManager()
+        system = System(hostname="LNX-01", ip="10.0.10.2", os="Linux Ubuntu 22.04", type="server")
+        engine = self._engine_for(state_manager, system)
+        termination_pids = []
+        original_termination = engine.activity_generator.generate_process_termination
+
+        def record_termination(*args: Any, **kwargs: Any) -> None:
+            termination_pids.append(kwargs["pid"])
+            return original_termination(*args, **kwargs)
+
+        engine.activity_generator.generate_process_termination = record_termination
+
+        start = datetime(2024, 3, 15, 8, 0, 0, tzinfo=UTC)
+        active_counts = []
+        created = 0
+        for hour in range(12):
+            current = start + timedelta(hours=hour)
+            for launch in range(4):
+                state_manager.set_current_time(current + timedelta(minutes=launch))
+                state_manager.create_process(
+                    "LNX-01",
+                    0,
+                    "/usr/bin/curl",
+                    "curl https://updates.example.local/manifest.json",
+                    "alice",
+                    "Medium",
+                    logon_id="linux-session-1",
+                )
+                created += 1
+            state_manager.set_current_time(current + timedelta(minutes=59))
+            engine._terminate_stale_processes(current + timedelta(minutes=59))
+            active_counts.append(len(state_manager.get_processes_on_system("LNX-01")))
+
+        assert max(active_counts[-6:]) <= 4
+        assert len(termination_pids) == created
+        assert state_manager.get_processes_on_system("LNX-01") == []
+
+    def test_stale_cleanup_skips_owner_that_cannot_form_a_valid_user(self):
+        """A stale process owned by a space-bearing identity must not crash cleanup.
+
+        Owners like "LOCAL SERVICE" violate the User.username pattern, so neither
+        _find_actor nor the synthetic-actor fallback can build a User for them.
+        Cleanup must skip such a process rather than raise a ValidationError.
+        """
+        state_manager = StateManager()
+        system = System(hostname="WKS-01", ip="10.0.10.1", os="Windows 10", type="workstation")
+        engine = self._engine_for(state_manager, system)
+
+        start = datetime(2024, 3, 15, 8, 0, 0, tzinfo=UTC)
+        state_manager.set_current_time(start)
+        pid = state_manager.create_process(
+            "WKS-01",
+            0,
+            r"C:\Program Files\Custom\customsvc.exe",
+            "customsvc.exe",
+            "LOCAL SERVICE",
+            "Medium",
+            logon_id="0x3e5",
+        )
+
+        current = start + timedelta(hours=12)
+        state_manager.set_current_time(current)
+        # Must not raise; the unmappable owner is skipped and left in state.
+        engine._terminate_stale_processes(current)
+
+        assert state_manager.get_process("WKS-01", pid) is not None
 
 
 class TestProtectionListCompleteness:

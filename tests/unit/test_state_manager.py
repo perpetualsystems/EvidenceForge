@@ -1149,3 +1149,54 @@ class TestStateQueries:
         assert summary["open_connections"] == 0
         assert summary["dns_cache_entries"] == 0
         assert "2024-01-15" in summary["current_time"]
+
+
+class TestOpenConnectionTupleIndex:
+    """The 5-tuple index backing O(1) endpoint-reuse lookups."""
+
+    def _sm(self) -> StateManager:
+        sm = StateManager()
+        sm.set_current_time(datetime(2024, 1, 15, 10, 0, 0, tzinfo=UTC))
+        return sm
+
+    def test_lookup_returns_matching_open_connection(self):
+        sm = self._sm()
+        cid = sm.open_connection("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        matches = sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        assert [c.conn_id for c in matches] == [cid]
+
+    def test_lookup_excludes_non_matching_tuples(self):
+        sm = self._sm()
+        sm.open_connection("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        assert sm.get_open_connections_for_tuple("10.0.0.5", 51001, "10.0.0.9", 443, "tcp") == []
+        assert sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 80, "tcp") == []
+        assert sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 443, "udp") == []
+
+    def test_lookup_normalizes_ipv4_mapped_prefix(self):
+        sm = self._sm()
+        cid = sm.open_connection("::ffff:10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        # Query without the prefix must still match the stored mapped address.
+        matches = sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        assert [c.conn_id for c in matches] == [cid]
+
+    def test_close_connection_removes_from_index(self):
+        sm = self._sm()
+        cid = sm.open_connection("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        assert sm.close_connection(cid) is True
+        assert sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 443, "tcp") == []
+        assert sm._open_connections_by_tuple == {}
+
+    def test_sweep_closed_connections_removes_from_index(self):
+        sm = self._sm()
+        cid = sm.open_connection("10.0.0.5", 51000, "10.0.0.9", 443, "tcp")
+        sm.state.open_connections[cid].state = "closed"
+        assert sm.sweep_closed_connections() == 1
+        assert sm.get_open_connections_for_tuple("10.0.0.5", 51000, "10.0.0.9", 443, "tcp") == []
+        assert sm._open_connections_by_tuple == {}
+
+    def test_index_stays_consistent_with_open_connections(self):
+        sm = self._sm()
+        cids = [sm.open_connection("10.0.0.5", 51000 + i, "10.0.0.9", 443, "tcp") for i in range(5)]
+        sm.close_connection(cids[2])
+        indexed = {c for cset in sm._open_connections_by_tuple.values() for c in cset}
+        assert indexed == set(sm.state.open_connections.keys())
