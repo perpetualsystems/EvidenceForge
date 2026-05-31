@@ -543,6 +543,61 @@ def _windows_stale_process_target_lifetime(
     )
 
 
+def _background_process_lifetime_seconds(
+    image: str,
+    command_line: str,
+    os_category: str,
+    rng: random.Random,
+) -> float | None:
+    """Return a bounded background lifetime for source-native process cleanup."""
+    if os_category == "linux":
+        lifetime = _linux_foreground_lifetime(image, command_line)
+        if lifetime is None:
+            return None
+        return rng.uniform(*lifetime)
+    return _windows_background_process_lifetime_seconds(image, command_line, rng)
+
+
+def _stale_process_target_lifetime(
+    image: str,
+    command_line: str,
+    os_category: str,
+    rng: random.Random,
+) -> float:
+    """Return a finite OS-aware target lifetime for non-system stale cleanup."""
+    bounded = _background_process_lifetime_seconds(image, command_line, os_category, rng)
+    if bounded is not None:
+        return bounded
+
+    if os_category != "linux":
+        return _windows_stale_process_target_lifetime(image, command_line, rng)
+
+    exe_name = image.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+    if exe_name in {"chrome", "chromium", "firefox", "thunderbird"}:
+        return _bounded_lognormal_seconds(
+            rng,
+            minimum=20 * 60.0,
+            median=3 * 3600.0,
+            p95=9 * 3600.0,
+            maximum=14 * 3600.0,
+        )
+    if exe_name in {"code", "codium", "slack", "zoom"}:
+        return _bounded_lognormal_seconds(
+            rng,
+            minimum=15 * 60.0,
+            median=2.5 * 3600.0,
+            p95=8 * 3600.0,
+            maximum=12 * 3600.0,
+        )
+    return _bounded_lognormal_seconds(
+        rng,
+        minimum=10 * 60.0,
+        median=90 * 60.0,
+        p95=6 * 3600.0,
+        maximum=10 * 3600.0,
+    )
+
+
 def _kernel_uptime_stamp(boot_uptime: float, scenario_start: datetime, timestamp: datetime) -> str:
     """Return source-native kernel monotonic uptime for a syslog timestamp."""
     event_time = timestamp if timestamp.tzinfo is not None else timestamp.replace(tzinfo=UTC)
@@ -3256,8 +3311,8 @@ class BaselineMixin:
         for hostname, pid_map in self._system_pids.items():
             seeded_pids[hostname] = set(pid_map.values())
 
-        rng = _get_rng()
         for system in self.scenario.environment.systems:
+            os_category = _get_os_category(system.os)
             protected_pids = seeded_pids.get(system.hostname, set())
             processes = self.state_manager.get_processes_on_system(system.hostname)
             for proc in list(processes):
@@ -3275,62 +3330,64 @@ class BaselineMixin:
                 is_short_lived = any(p in image_lower for p in short_lived)
                 lifetime_rng = random.Random(
                     _stable_seed(
-                        "windows_stale_process_lifetime:"
-                        f"{system.hostname}:{proc.pid}:{proc.image}:{proc.start_time.isoformat()}"
+                        "stale_process_lifetime:"
+                        f"{os_category}:{system.hostname}:{proc.pid}:"
+                        f"{proc.image}:{proc.start_time.isoformat()}"
                     )
                 )
-                target_lifetime = _windows_stale_process_target_lifetime(
+                target_lifetime = _stale_process_target_lifetime(
                     proc.image,
                     proc.command_line,
+                    os_category,
                     lifetime_rng,
                 )
                 target_end = proc.start_time + timedelta(seconds=target_lifetime)
                 if current_hour < target_end:
                     continue
 
-                bounded_lifetime = _windows_background_process_lifetime_seconds(
-                    proc.image,
-                    proc.command_line,
-                    random.Random(
-                        _stable_seed(
-                            "windows_bounded_process_lifetime_probe:"
-                            f"{system.hostname}:{proc.pid}:{proc.image}:{proc.start_time.isoformat()}"
-                        )
-                    ),
+                actor = self._find_actor(proc.username) or User(
+                    username=proc.username,
+                    full_name=proc.username,
+                    email=f"{proc.username}@example.local",
+                    enabled=True,
                 )
-                termination_probability = 0.95 if bounded_lifetime is not None else 0.72
-                if rng.random() < termination_probability:
-                    actor = self._find_actor(proc.username)
-                    if not actor:
-                        continue
 
-                    logon_id = proc.logon_id
-                    if not logon_id:
-                        sessions = self.state_manager.get_sessions_for_user(proc.username)
-                        session = next(
-                            (
-                                candidate
-                                for candidate in sessions
-                                if candidate.system == system.hostname
-                            ),
-                            None,
-                        )
-                        logon_id = session.logon_id if session else "0x0"
-
-                    term_time = target_end + timedelta(seconds=rng.uniform(0.2, 75.0))
-                    if is_short_lived and term_time > current_hour + timedelta(hours=1):
-                        continue
-                    if proc.last_activity_time is not None and term_time <= proc.last_activity_time:
-                        term_time = proc.last_activity_time + timedelta(seconds=rng.uniform(2, 30))
-                    self.state_manager.set_current_time(term_time)
-                    self.activity_generator.generate_process_termination(
-                        user=actor,
-                        system=system,
-                        time=term_time,
-                        pid=proc.pid,
-                        process_name=proc.image,
-                        logon_id=logon_id,
+                logon_id = proc.logon_id
+                if not logon_id:
+                    sessions = self.state_manager.get_sessions_for_user(proc.username)
+                    session = next(
+                        (
+                            candidate
+                            for candidate in sessions
+                            if candidate.system == system.hostname
+                        ),
+                        None,
                     )
+                    logon_id = session.logon_id if session else "0x0"
+
+                termination_rng = random.Random(
+                    _stable_seed(
+                        "stale_process_termination:"
+                        f"{os_category}:{system.hostname}:{proc.pid}:"
+                        f"{proc.image}:{proc.start_time.isoformat()}"
+                    )
+                )
+                term_time = target_end + timedelta(seconds=termination_rng.uniform(0.2, 75.0))
+                if is_short_lived and term_time > current_hour + timedelta(hours=1):
+                    continue
+                if proc.last_activity_time is not None and term_time <= proc.last_activity_time:
+                    term_time = proc.last_activity_time + timedelta(
+                        seconds=termination_rng.uniform(2, 30)
+                    )
+                self.state_manager.set_current_time(term_time)
+                self.activity_generator.generate_process_termination(
+                    user=actor,
+                    system=system,
+                    time=term_time,
+                    pid=proc.pid,
+                    process_name=proc.image,
+                    logon_id=logon_id,
+                )
 
     def _evaluate_firewall_policy(
         self,
